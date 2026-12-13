@@ -873,7 +873,7 @@ class CS_OT_retarget_run(Operator):
                 target.animation_data.action=None
             action,count,scale=retarget.retarget(context,source,target,map_rows(p),start,end,
                 align_rest=p.rt_align_rest,in_place=p.rt_in_place,leg_mode=p.rt_leg_mode,
-                height_offset=p.rt_height_offset)
+                arm_mode=p.rt_arm_mode,height_offset=p.rt_height_offset)
         except Exception as exc:
             self.report({"ERROR"},"Retarget failed: "+str(exc))
             return {"CANCELLED"}

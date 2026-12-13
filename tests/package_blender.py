@@ -14,7 +14,7 @@ addon_utils.enable("chimera_kit",default_set=False,persistent=True)
 import chimera_kit as cs
 assert Path(cs.__file__).resolve().is_relative_to(dest.resolve())
 assert hasattr(bpy.types.Scene,"cs_settings")
-assert cs.bl_info["version"]==(1,7,0)
+assert cs.bl_info["version"]==(1,8,0)
 from chimera_kit import template
 assert set(template.data()["levels"])=={"LOW","BASE"},"the human templates should ship in the zip"
 bpy.ops.wm.open_mainfile(filepath=str(ROOT/"Character_Studio_Demo.blend"))

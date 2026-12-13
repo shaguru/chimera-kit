@@ -522,7 +522,7 @@ class CS_PT_files(CSPanel,bpy.types.Panel):
 
 class CS_PT_retarget(CSPanel,bpy.types.Panel):
     bl_idname="CS_PT_retarget"
-    bl_label="Retarget, Mixamo & CloudRig"
+    bl_label="Retarget · Mixamo, Rigify & CloudRig"
     tab="RETARGET"
     bl_order=1
     bl_parent_id="CS_PT_studio"
@@ -559,7 +559,7 @@ class CS_PT_retarget(CSPanel,bpy.types.Panel):
                         continue
                     row=box.row(align=True)
                     row.label(text=item.label)
-                    if item.kind in {"IK_FOOT","POLE"}:
+                    if item.kind in {"IK_FOOT","IK_HAND","IK_TOE","POLE","POLE_ARM"}:
                         row.label(text=item.source or "—")
                     else:
                         row.prop_search(item,"source",p.rt_source.data,"bones",text="")
@@ -584,6 +584,7 @@ class CS_PT_retarget(CSPanel,bpy.types.Panel):
             row.prop(p,"rt_frame_start")
             row.prop(p,"rt_frame_end")
         col=layout.column(align=True)
+        col.prop(p,"rt_arm_mode")
         col.prop(p,"rt_leg_mode")
         col.prop(p,"rt_align_rest")
         col.prop(p,"rt_in_place")

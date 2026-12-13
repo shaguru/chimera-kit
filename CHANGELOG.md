@@ -1,5 +1,13 @@
 # Changes
 
+## 1.8.0
+
+- **Universal retargeting across Mixamo, Rigify, CloudRig and Chimera Kit.** Motion now transfers cleanly in every direction between Chimera Kit creatures, downloaded Mixamo FBX files, generated Rigify rigs (`Human` and `Basic Human`) and generated CloudRig characters (`META-Cloud_Human` and `META-Sintel`).
+- **FK + IK arms as well as legs.** Rigify and CloudRig default to IK mode on the arms, so keying only FK arm bones left the arms frozen while the IK feet walked. Auto-map and retargeting now pair and key **IK hands** (`hand_ik` / `IK-Hand`), **elbow poles** (`upper_arm_ik_target` / `POLE-Arm`) and **IK toes** (`toe_ik`) alongside the FK chains, anchored from the target rig's posed shoulder sockets so different arm proportions never over-stretch or collapse the elbow.
+- **Arms mode selector & automatic rig switches.** Added an **Arms** (`FK + IK`, `IK hands only`, `FK only`) option beside **Legs** in the Retarget panel. Retargeting automatically enables Rigify's `pole_vector` switches when pole targets are driven, disables CloudRig's `Spine_ik` / `ik_spine` override when FK spine controls are driven, and sets limb IK/FK switches when an explicit `FK` or `IK` mode is chosen.
+- **Full Rigify anatomy recognition.** Recognises Rigify's unprefixed `neck`, `head`, `shoulder` and 30 finger phalanx controls, splits `ORG-spine..spine.006` into pelvis, spine, neck and head reference bones, and excludes inverted pelvis-ancestor `spine_fk` controls so upper-spine bend never swings the hip sockets off `torso`.
+- **Mixamo FBX unit-mismatch handling.** Mixamo FBX files that store metre bone coordinates under a centimetre header (`0.01` object scale, importing 1.6 cm tall) are restored to human scale on import, while retargeting continues to handle armatures of any object scale in either direction.
+
 ## 1.7.0
 
 - **Presets build on the spot.** Picking a preset builds it at once. The creature it replaces is deleted if nothing has been done to it yet (no animation, fitting, appended structures or mesh of your own); otherwise it is hidden and kept. **Build another creature** adds one alongside.

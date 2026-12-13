@@ -2,7 +2,7 @@
 
 bl_info = {
     "name": "Chimera Kit", "author": "Chimera Kit contributors",
-    "version": (1, 7, 0), "blender": (4, 2, 0), "category": "Rigging",
+    "version": (1, 8, 0), "blender": (4, 2, 0), "category": "Rigging",
     "location": "3D View > Sidebar > Chimera Kit",
     "description": "Build creature rigs, pose with IK, generate gaits and bind meshes",
 }
@@ -426,6 +426,10 @@ class CSSettings(bpy.types.PropertyGroup):
         description="Correct for different rest poses, such as a T-pose source and an A-pose target")
     rt_in_place: BoolProperty(name="In place", default=False,
         description="Remove horizontal travel so the target walks on the spot")
+    rt_arm_mode: EnumProperty(name="Arms", items=[
+        ("BOTH","FK + IK","Key FK arm controls and IK hands, so either mode of the target rig plays the motion"),
+        ("IK","IK hands only","Key IK hand and elbow pole controls"),
+        ("FK","FK only","Key FK arm rotations")], default="BOTH")
     rt_leg_mode: EnumProperty(name="Legs", items=[
         ("BOTH","FK + IK","Key FK leg controls and IK feet, so either mode of the target rig plays the motion"),
         ("IK","IK feet only","Key IK foot and knee pole controls"),

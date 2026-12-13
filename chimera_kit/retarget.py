@@ -19,7 +19,7 @@ LIMB_SLOTS=("shoulder","upper_arm","forearm","hand","thigh","shin","foot","toe")
 # Slot whose head gives each slot its rest direction.
 CHILD={"shoulder":"upper_arm","upper_arm":"forearm","forearm":"hand","thigh":"shin","shin":"foot","foot":"toe"}
 # Leaf slots without a mapped child reuse the correction of this slot.
-INHERIT={"hand":"forearm","toe":"foot"}
+INHERIT={"hand":"forearm","ik_hand":"forearm","toe":"foot","ik_toe":"foot"}
 
 SYNONYMS={
     "hips":{"hips","hip","pelvis"},
@@ -37,7 +37,10 @@ SYNONYMS={
 SPINE_WORDS=("spine","chest","ribcage","abdomen","waist","belly","stomach","upperchest")
 FINGER_WORDS={"thumb":("thumb",),"index":("index","pointer"),"middle":("middle","mid"),
               "ring":("ring",),"pinky":("pinky","little","pinkie")}
-PREFIXES=("DEF","ORG","MCH","STR","TGT","FK","IK","CTRL","POLE","MSTR","ROOT","TWK","VIS","P","WGT","CON","SKH","PSX")
+PREFIXES=("DEF","ORG","MCH","STR","TGT","FK","IK","CTRL","POLE","MSTR","ROOT","TWK","VIS","P","WGT","CON","SKH","SKP","PSX",
+          "DSP","LINE","SNAP","RIK","ROLL","SCALE","W","HNG","M")
+INTERNAL={"DEF","ORG","MCH","STR","TGT","VIS","WGT","TWK","CON","SKH","SKP","PSX","P",
+          "DSP","LINE","SNAP","RIK","ROLL","SCALE","W","HNG","M"}
 
 def parse(name):
     """Split a bone name into rig-layer classes, a letters-only core, a side and a number."""
@@ -85,7 +88,7 @@ def finger_of(core):
     return None
 
 def empty_layout():
-    layout={"hips":"","spine":[],"neck":"","head":"","ik_foot":{},"pole_leg":{},"fingers":{}}
+    layout={"hips":"","spine":[],"neck":"","head":"","ik_foot":{},"pole_leg":{},"ik_toe":{},"ik_hand":{},"pole_arm":{},"fingers":{}}
     for slot in LIMB_SLOTS:
         layout[slot]={}
     return layout
@@ -113,7 +116,8 @@ def match_layer(arm,wanted):
             continue
         finger=finger_of(core)
         if finger:
-            layout["fingers"].setdefault((finger,side),[]).append(bone)
+            if not re.search(r"[._\- ][LlRr]\.\d+$",bone.name):
+                layout["fingers"].setdefault((finger,side),[]).append(bone)
             continue
         for slot in LIMB_SLOTS:
             if core in SYNONYMS[slot]:
@@ -174,44 +178,127 @@ def describe(arm):
         return "Chimera Kit rig",skeleton,controls
     layers={layer:match_layer(arm,layer) for layer in ("","ORG","DEF","FK")}
     fk=layers["FK"]
+    plain=layers[""]
     if score(fk)>=6:
-        # A control rig: key FK controls, plus IK feet and a torso master.
-        skeleton=max((layers["ORG"],layers["DEF"],fk),key=score)
-        if score(layers["ORG"])>=score(skeleton)-1 and score(layers["ORG"])>=6:
-            skeleton=layers["ORG"]
+        # A control rig: key FK controls, plus IK hands/feet, poles and a torso master.
+        if arm.data.get("is_generated_cloudrig") and score(plain)>=score(layers["DEF"]):
+            skeleton=plain
+        else:
+            skeleton=max((layers["ORG"],layers["DEF"],fk),key=score)
+            if score(layers["ORG"])>=score(skeleton)-1 and score(layers["ORG"])>=6:
+                skeleton=layers["ORG"]
+        skeleton=dict(skeleton)
+        skeleton["spine"]=list(skeleton["spine"])
+        skeleton["fingers"]=dict(skeleton["fingers"])
         controls=json.loads(json.dumps({k:v for k,v in fk.items() if k!="fingers"}))
         controls["fingers"]=dict(fk["fingers"])
+
+        # Rigs like Rigify leave neck, head, clavicles and fingers unprefixed.
+        def free_control(name):
+            pb=arm.pose.bones.get(name) if name else None
+            return bool(pb) and not any(c.type=="COPY_TRANSFORMS" for c in pb.constraints)
+        for key in ("neck","head"):
+            if not controls[key] and free_control(plain[key]):
+                controls[key]=plain[key]
+        for slot in LIMB_SLOTS:
+            for side in SIDES:
+                if side not in controls[slot] and free_control(plain[slot].get(side)):
+                    controls[slot][side]=plain[slot][side]
+        if not controls["fingers"]:
+            for key,chain in plain["fingers"].items():
+                if chain and all(free_control(n) for n in chain):
+                    controls["fingers"][key]=list(chain)
+
+        # Rigify names its entire central ORG/DEF column spine..spine.006; split
+        # head, neck and pelvis out using the rest positions of the head/neck controls.
+        def world_z(name):
+            return (arm.matrix_world @ arm.data.bones[name].head_local).z
+        if not skeleton["head"] and controls["head"] in arm.data.bones and skeleton["spine"]:
+            hz=world_z(controls["head"])
+            at_head=[n for n in skeleton["spine"] if world_z(n)>=hz-1e-3]
+            if at_head:
+                skeleton["head"]=at_head[0]
+                skeleton["spine"]=[n for n in skeleton["spine"] if world_z(n)<hz-1e-3]
+        if not skeleton["neck"] and controls["neck"] in arm.data.bones and skeleton["spine"]:
+            nz=world_z(controls["neck"])
+            at_neck=[n for n in skeleton["spine"] if world_z(n)>=nz-1e-3]
+            if at_neck:
+                skeleton["neck"]=at_neck[0]
+                skeleton["spine"]=[n for n in skeleton["spine"] if world_z(n)<nz-1e-3]
+        if not skeleton["hips"] and len(skeleton["spine"])>=2:
+            skeleton["hips"]=skeleton["spine"].pop(0)
+
         torso=[]
         feet={}
-        poles={}
+        leg_poles={}
+        ik_toes={}
+        hands={}
+        arm_poles={}
         for bone in arm.data.bones:
             info=parse(bone.name)
             classes=info["classes"]
-            if {"DEF","ORG","MCH","STR","TGT","VIS","WGT","TWK","CON","SKH","PSX","P"} & set(classes):
+            if INTERNAL & set(classes):
                 continue
             core,side=info["core"],info["side"]
+            if "tweak" in core:
+                continue
             if not side and ("torso" in core or core in {"cog","com"}):
                 torso.append((len(bone.name),bone.name))
-            if side and "IK" in classes and "foot" in core and "POLE" not in classes and "pole" not in core \
-                    and "roll" not in core and "heel" not in core:
+            if side and "IK" in classes and ("foot" in core or "ankle" in core) and "POLE" not in classes \
+                    and not any(w in core for w in ("pole","target","roll","heel","spin","outer")):
                 # Prefer a master control over the bare IK target.
                 rank=(0 if "MSTR" in classes else 1,len(bone.name))
                 if side not in feet or rank<feet[side][0]:
                     feet[side]=(rank,bone.name)
-            if side and ("POLE" in classes or "pole" in core) and any(w in core for w in ("leg","knee","thigh","shin","foot")):
+            if side and ((("POLE" in classes or "pole" in core) and any(w in core for w in ("leg","knee","thigh","shin","foot")))
+                         or ("IK" in classes and "target" in core and any(w in core for w in ("thigh","leg","knee","shin")))):
                 rank=len(bone.name)
-                if side not in poles or rank<poles[side][0]:
-                    poles[side]=(rank,bone.name)
+                if side not in leg_poles or rank<leg_poles[side][0]:
+                    leg_poles[side]=(rank,bone.name)
+            if side and "IK" in classes and core in SYNONYMS["toe"]:
+                rank=len(bone.name)
+                if side not in ik_toes or rank<ik_toes[side][0]:
+                    ik_toes[side]=(rank,bone.name)
+            if side and "IK" in classes and core in SYNONYMS["hand"]:
+                rank=(0 if "MSTR" in classes else 1,len(bone.name))
+                if side not in hands or rank<hands[side][0]:
+                    hands[side]=(rank,bone.name)
+            if side and ((("POLE" in classes or "pole" in core) and any(w in core for w in ("arm","elbow","forearm","bicep")))
+                         or ("IK" in classes and "target" in core and any(w in core for w in ("arm","upperarm","forearm","elbow")))):
+                rank=len(bone.name)
+                if side not in arm_poles or rank<arm_poles[side][0]:
+                    arm_poles[side]=(rank,bone.name)
         if torso:
             controls["hips"]=min(torso)[1]
         elif not controls["hips"]:
-            plain=layers[""]
             controls["hips"]=plain["hips"] or skeleton["hips"]
         if not skeleton["hips"]:
             skeleton["hips"]=controls["hips"]
+
+        # Do not map inverted lower-spine FK controls that sit above the pelvis in
+        # the parenting tree (Rigify's spine_fk / spine_fk.001), or rotating them
+        # will swing the pelvis and hip sockets off the torso control.
+        if skeleton["hips"] in arm.data.bones and controls["spine"]:
+            pelvis_ancestors=set()
+            parent=arm.data.bones[skeleton["hips"]].parent
+            while parent:
+                pelvis_ancestors.add(parent.name)
+                parent=parent.parent
+            upper_spine=[n for n in controls["spine"] if n not in pelvis_ancestors]
+            if upper_spine:
+                controls["spine"]=upper_spine
+
         controls["ik_foot"]={side:value[1] for side,value in feet.items()}
-        controls["pole_leg"]={side:value[1] for side,value in poles.items()}
-        kind="CloudRig-style control rig" if any(b.name.startswith("FK-") for b in arm.data.bones) else "Control rig"
+        controls["pole_leg"]={side:value[1] for side,value in leg_poles.items()}
+        controls["ik_toe"]={side:value[1] for side,value in ik_toes.items()}
+        controls["ik_hand"]={side:value[1] for side,value in hands.items()}
+        controls["pole_arm"]={side:value[1] for side,value in arm_poles.items()}
+        if any(b.name.startswith("FK-") for b in arm.data.bones):
+            kind="CloudRig-style control rig"
+        elif arm.data.get("rig_id") or any(b.name.endswith(("_fk.L","_fk.R")) for b in arm.data.bones):
+            kind="Rigify control rig"
+        else:
+            kind="Control rig"
         return kind,skeleton,controls
     skeleton=max((layers[""],layers["ORG"],layers["DEF"]),key=score)
     mixamo=any("mixamorig" in b.name.lower() for b in arm.data.bones)
@@ -238,10 +325,20 @@ def automap(source,target):
             rows.append(dict(slot=slot,label=label,kind=kind,source=source_bone or "",
                              target=target_bone or "",ref=ref_bone or target_bone or ""))
     row("hips","Hips","HIPS",src["hips"],ctl["hips"],ref["hips"])
-    ref_spine=spread(ref["spine"],ctl["spine"])
-    for index,(source_bone,target_bone) in enumerate(spread(src["spine"],ctl["spine"])):
-        row(f"spine.{index+1}",f"Spine {index+1}","ROT",source_bone,target_bone,
-            ref_spine[index][0] if index<len(ref_spine) else target_bone)
+    if ctl["spine"] and ref["spine"] and len(ctl["spine"])<len(ref["spine"]):
+        # Some control rigs (Rigify) only expose FK controls for the upper spine segments.
+        src_for_ref=dict(zip([r for _,r in spread(src["spine"],ref["spine"])],
+                             [s for s,_ in spread(src["spine"],ref["spine"])])) if src["spine"] else {}
+        for index,target_bone in enumerate(ctl["spine"]):
+            th=target.data.bones[target_bone].head_local
+            ref_bone=min(ref["spine"],key=lambda r:(target.data.bones[r].head_local-th).length)
+            source_bone=src_for_ref.get(ref_bone) or (src["spine"][min(index,len(src["spine"])-1)] if src["spine"] else "")
+            row(f"spine.{index+1}",f"Spine {index+1}","ROT",source_bone,target_bone,ref_bone)
+    else:
+        ref_spine=spread(ref["spine"],ctl["spine"])
+        for index,(source_bone,target_bone) in enumerate(spread(src["spine"],ctl["spine"])):
+            row(f"spine.{index+1}",f"Spine {index+1}","ROT",source_bone,target_bone,
+                ref_spine[index][0] if index<len(ref_spine) else target_bone)
     row("neck","Neck","ROT",src["neck"],ctl["neck"],ref["neck"])
     row("head","Head","ROT",src["head"],ctl["head"],ref["head"])
     labels={"shoulder":"Clavicle","upper_arm":"Upper arm","forearm":"Forearm","hand":"Hand",
@@ -250,12 +347,21 @@ def automap(source,target):
         for slot in LIMB_SLOTS:
             row(f"{slot}.{side}",f"{labels[slot]} {side}","ROT",src[slot].get(side),
                 ctl[slot].get(side),ref[slot].get(side))
+        if ctl.get("ik_hand",{}).get(side):
+            row(f"ik_hand.{side}",f"IK hand {side}","IK_HAND",src["hand"].get(side),
+                ctl["ik_hand"][side],ref["hand"].get(side))
+        if ctl.get("pole_arm",{}).get(side):
+            row(f"pole_arm.{side}",f"Elbow pole {side}","POLE_ARM",src["forearm"].get(side),
+                ctl["pole_arm"][side],ref["forearm"].get(side))
         if ctl["ik_foot"].get(side):
             row(f"ik_foot.{side}",f"IK foot {side}","IK_FOOT",src["foot"].get(side),
                 ctl["ik_foot"][side],ref["foot"].get(side))
         if ctl["pole_leg"].get(side):
             row(f"pole_leg.{side}",f"Knee pole {side}","POLE",src["shin"].get(side),
                 ctl["pole_leg"][side],ref["shin"].get(side))
+        if ctl.get("ik_toe",{}).get(side):
+            row(f"ik_toe.{side}",f"IK toe {side}","IK_TOE",src["toe"].get(side),
+                ctl["ik_toe"][side],ref["toe"].get(side))
     for side in SIDES:
         for finger in FINGERS:
             source_chain=src["fingers"].get((finger,side),[])
@@ -320,8 +426,79 @@ def write_curve(action,obj,path,index,group,frames,values):
 HELPER_NAME="CK · Retarget helper"
 CONSTRAINT_NAME="CK · Retarget"
 
+def prepare_target_switches(target,usable_slots,arm_mode,leg_mode):
+    """Configure and record custom rig properties (IK/FK switches, spine IK overrides,
+    Rigify pole-vector toggles) so keyed controls actually drive the character."""
+    prop_curves=[]
+    def set_prop(bone_name,prop_name,value):
+        pb=target.pose.bones.get(bone_name)
+        if pb is None or prop_name not in pb:
+            return
+        current=pb[prop_name]
+        pb[prop_name]=bool(value) if isinstance(current,bool) else (int(round(value)) if isinstance(current,int) else float(value))
+        escaped_bone=bone_name.replace('\\','\\\\').replace('"','\\"')
+        escaped_prop=prop_name.replace('\\','\\\\').replace('"','\\"')
+        prop_curves.append((f'pose.bones["{escaped_bone}"]["{escaped_prop}"]',bone_name,float(value)))
+
+    # CloudRig Properties bone: disable IK spine override when FK spine controls are driven,
+    # and match limb IK/FK switches when an explicit FK-only or IK-only mode is requested.
+    if "Properties" in target.pose.bones:
+        if any(s.startswith("spine.") for s in usable_slots):
+            for key in ("Spine_ik","ik_spine"):
+                set_prop("Properties",key,0.0)
+        for side,word in (("L","left"),("R","right")):
+            if arm_mode=="FK" or (f"upper_arm.{side}" in usable_slots and f"ik_hand.{side}" not in usable_slots):
+                set_prop("Properties",f"ik_{word}_arm",0.0)
+            elif arm_mode=="IK" and f"ik_hand.{side}" in usable_slots:
+                set_prop("Properties",f"ik_{word}_arm",1.0)
+            if leg_mode=="FK" or (f"thigh.{side}" in usable_slots and f"ik_foot.{side}" not in usable_slots):
+                set_prop("Properties",f"ik_{word}_leg",0.0)
+            elif leg_mode=="IK" and f"ik_foot.{side}" in usable_slots:
+                set_prop("Properties",f"ik_{word}_leg",1.0)
+
+    # Rigify limb parent bones: enable pole_vector whenever we key a pole target,
+    # and set IK_FK (0.0 = IK, 1.0 = FK) when FK-only or IK-only is requested.
+    for side in SIDES:
+        arm_parent=f"upper_arm_parent.{side}"
+        if f"pole_arm.{side}" in usable_slots:
+            set_prop(arm_parent,"pole_vector",1.0)
+        if arm_mode=="FK" or (f"upper_arm.{side}" in usable_slots and f"ik_hand.{side}" not in usable_slots):
+            set_prop(arm_parent,"IK_FK",1.0)
+        elif arm_mode=="IK" and f"ik_hand.{side}" in usable_slots:
+            set_prop(arm_parent,"IK_FK",0.0)
+        leg_parent=f"thigh_parent.{side}"
+        if f"pole_leg.{side}" in usable_slots:
+            set_prop(leg_parent,"pole_vector",1.0)
+        if leg_mode=="FK" or (f"thigh.{side}" in usable_slots and f"ik_foot.{side}" not in usable_slots):
+            set_prop(leg_parent,"IK_FK",1.0)
+        elif leg_mode=="IK" and f"ik_foot.{side}" in usable_slots:
+            set_prop(leg_parent,"IK_FK",0.0)
+
+    if prop_curves:
+        target.update_tag()
+    return prop_curves
+
+def pole_location(root_pos,mid_pos,end_pos,anat_dir,distance):
+    """Place a 2-bone IK pole target in the limb's bend plane, smoothly falling
+    back to the upper bone's rotated rest pole axis when the limb is straight."""
+    line=end_pos-root_pos
+    line_len=line.length
+    u=line/max(line_len,1e-6)
+    geom=(mid_pos-root_pos)-u*((mid_pos-root_pos).dot(u))
+    anat=anat_dir-u*(anat_dir.dot(u))
+    anat=anat.normalized() if anat.length>1e-6 else Vector((0,-1,0))
+    geom_len=geom.length
+    span=max(distance,line_len,1e-4)
+    if geom_len<1e-5 or (geom.dot(anat)<0 and geom_len<0.025*span):
+        direction=anat
+    else:
+        w=min(1.0,geom_len/(0.05*span))
+        blended=geom.normalized()*w+anat*(1.0-w)
+        direction=blended.normalized() if blended.length>1e-6 else geom.normalized()
+    return (root_pos+end_pos)*.5+direction*distance
+
 def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in_place=False,
-             leg_mode="BOTH",height_offset=0.0,action_name=""):
+             leg_mode="BOTH",arm_mode="BOTH",height_offset=0.0,action_name=""):
     """Key `target` so that it performs `source`'s motion. Returns the new action."""
     if source==target:
         raise ValueError("Choose two different armatures")
@@ -329,21 +506,27 @@ def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in
         raise ValueError("The frame range is empty")
     by_slot={}
     for r in rows:
+        if not r.get("ref") or r["ref"] not in target.data.bones:
+            r=dict(r,ref=r.get("target",""))
         by_slot[r["slot"]]=r
     usable=[]
-    for r in rows:
+    for r in by_slot.values():
         if not r["source"] or not r["target"]:
             continue
         if r["source"] not in source.data.bones:
             raise ValueError("Source bone not found: "+r["source"])
         if r["target"] not in target.data.bones:
             raise ValueError("Target bone not found: "+r["target"])
-        if not r.get("ref") or r["ref"] not in target.data.bones:
-            r=dict(r,ref=r["target"])
-        base,_=slot_base(r["slot"])
-        if leg_mode=="IK" and base in {"thigh","shin","foot"} and by_slot.get("ik_foot."+r["slot"].split(".")[-1],{}).get("target"):
+        base,side=slot_base(r["slot"])
+        if leg_mode=="IK" and base in {"thigh","shin","foot"} and by_slot.get("ik_foot."+side,{}).get("target"):
             continue
-        if leg_mode=="FK" and r["kind"] in {"IK_FOOT","POLE"}:
+        if leg_mode=="IK" and base=="toe" and by_slot.get("ik_toe."+side,{}).get("target"):
+            continue
+        if leg_mode=="FK" and r["kind"] in {"IK_FOOT","POLE","IK_TOE"}:
+            continue
+        if arm_mode=="IK" and base in {"upper_arm","forearm","hand"} and by_slot.get("ik_hand."+side,{}).get("target"):
+            continue
+        if arm_mode=="FK" and r["kind"] in {"IK_HAND","POLE_ARM"}:
             continue
         usable.append(r)
     if not usable:
@@ -363,21 +546,28 @@ def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in
             nxt=by_slot.get("head")
         elif base in {"ik_foot"}:
             nxt=by_slot.get("toe."+side)
-        elif base=="hand":
+        elif base in {"hand","ik_hand"}:
             nxt=by_slot.get(f"middle.1.{side}")
         else:
             nxt=by_slot.get(f"{CHILD[base]}.{side}") if base in CHILD else None
         mine=r[which] if which=="source" else r["ref"]
         other=(nxt or {}).get(which if which=="source" else "ref")
-        if not other or other not in arm.data.bones or other==mine:
-            return None
-        vector=rest_matrix(arm,other).translation-rest_matrix(arm,mine).translation
-        return vector.normalized() if vector.length>1e-6 else None
+        if other and other in arm.data.bones and other!=mine:
+            vector=rest_matrix(arm,other).translation-rest_matrix(arm,mine).translation
+            return vector.normalized() if vector.length>1e-6 else None
+        if base in {"foot","ik_foot"} and mine in arm.data.bones:
+            bone=arm.data.bones[mine]
+            vector=(arm.matrix_world @ bone.tail_local)-(arm.matrix_world @ bone.head_local)
+            return vector.normalized() if vector.length>1e-6 else None
+        return None
 
+    # Compute rest-alignment for all valid rows (including upper_arm/forearm/thigh
+    # even in IK-only mode, so IK hands and poles still know the limb swing).
+    all_valid=[r for r in by_slot.values() if r["source"] in source.data.bones and r["ref"] in target.data.bones]
     align={}
-    for r in usable:
+    for r in all_valid:
         correction=Quaternion()
-        if align_rest and r["kind"] in {"ROT","IK_FOOT"} and slot_base(r["slot"])[0]!="head":
+        if align_rest and r["kind"] in {"ROT","IK_FOOT","IK_HAND","IK_TOE"} and slot_base(r["slot"])[0]!="head":
             a=direction(source,"source",r)
             b=direction(target,"ref",r)
             if a and b:
@@ -385,7 +575,7 @@ def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in
             else:
                 correction=None
         align[r["slot"]]=correction
-    for r in usable:
+    for r in all_valid:
         if align[r["slot"]] is None:
             base,side=slot_base(r["slot"])
             parent=INHERIT.get(base)
@@ -395,10 +585,16 @@ def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in
             else:
                 inherited=align.get(f"{parent}.{side}") if parent else None
             align[r["slot"]]=inherited or Quaternion()
+    for r in usable:
+        align.setdefault(r["slot"],Quaternion())
 
-    source_rest={r["slot"]:rest_matrix(source,r["source"]) for r in usable}
+    source_rest={r["slot"]:rest_matrix(source,r["source"]) for r in all_valid}
+    for r in usable:
+        source_rest.setdefault(r["slot"],rest_matrix(source,r["source"]))
     target_rest={r["slot"]:rest_matrix(target,r["target"]) for r in usable}
-    ref_rest={r["slot"]:rest_matrix(target,r["ref"]) for r in usable}
+    ref_rest={r["slot"]:rest_matrix(target,r["ref"]) for r in all_valid}
+    for r in usable:
+        ref_rest.setdefault(r["slot"],rest_matrix(target,r["ref"]))
     source_rest_rot={slot:rotation_of(m) for slot,m in source_rest.items()}
     target_rest_rot={slot:rotation_of(m) for slot,m in target_rest.items()}
     source_legs=leg_length(source,by_slot,"source")
@@ -412,11 +608,39 @@ def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in
             if hips and hips["target"] in target.data.bones else 0
         scale=b/a if a>1e-6 and b>1e-6 else 1.0
 
+    # Precompute rest pole directions & distances for leg and arm IK poles.
+    leg_pole_rest={}
+    arm_kinematics={}
+    for side in SIDES:
+        if f"pole_leg.{side}" in lookup:
+            p_pos=target_rest[f"pole_leg.{side}"].translation
+            m_pos=ref_rest[f"pole_leg.{side}"].translation
+            d=p_pos-m_pos
+            leg_pole_rest[side]=(d.normalized() if d.length>1e-6 else Vector((0,-1,0)),
+                                 max(target_legs*.75,d.length))
+        ua,fa,ha=by_slot.get(f"upper_arm.{side}"),by_slot.get(f"forearm.{side}"),by_slot.get(f"hand.{side}")
+        if (f"ik_hand.{side}" in lookup or f"pole_arm.{side}" in lookup) and ua and fa and ha \
+                and all(x["source"] in source.data.bones and x["ref"] in target.data.bones for x in (ua,fa,ha)):
+            u_rest=ref_rest[f"upper_arm.{side}"].translation
+            f_rest=ref_rest[f"forearm.{side}"].translation
+            h_rest=ref_rest[f"hand.{side}"].translation
+            arm_len=(f_rest-u_rest).length+(h_rest-f_rest).length
+            p_dir,p_dist=Vector((0,1,0)),max(arm_len*.75,.3)
+            if f"pole_arm.{side}" in lookup:
+                d=target_rest[f"pole_arm.{side}"].translation-f_rest
+                if d.length>1e-6:
+                    p_dir,p_dist=d.normalized(),max(arm_len*.65,d.length)
+            arm_kinematics[side]=dict(ref_upper=ua["ref"],vec_upper=f_rest-u_rest,vec_fore=h_rest-f_rest,
+                                      pole_dir=p_dir,pole_dist=p_dist)
+
     scene=context.scene
     view_layer=context.view_layer
     previous_frame=scene.frame_current
     if context.object and context.object.mode!="OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
+
+    prop_curves=prepare_target_switches(target,set(lookup.keys()),arm_mode,leg_mode)
+    view_layer.update()
 
     # Helper armature: one free bone per driven control, posed in world space.
     data=bpy.data.armatures.new(HELPER_NAME)
@@ -446,15 +670,25 @@ def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in
         added.append((pose_bone,c))
     for r in usable:
         pose_bone=target.pose.bones[r["target"]]
-        if r["kind"] in {"HIPS","IK_FOOT","POLE"}:
+        if r["kind"] in {"HIPS","IK_FOOT","IK_HAND","POLE","POLE_ARM"}:
             constrain(pose_bone,"COPY_LOCATION",helper_name[r["slot"]])
-        if r["kind"]!="POLE":
+        if r["kind"] not in {"POLE","POLE_ARM"}:
             constrain(pose_bone,"COPY_ROTATION",helper_name[r["slot"]])
 
     frames=list(range(frame_start,frame_end+1))
     samples={r["slot"]:{"loc":[],"rot":[]} for r in usable}
     source_inverse_rest={slot:q.inverted() for slot,q in source_rest_rot.items()}
     hips_row=lookup.get("hips")
+    sample_rows={r["slot"]:r for r in usable}
+    for side in arm_kinematics:
+        for stem in ("upper_arm","forearm","hand"):
+            slot=f"{stem}.{side}"
+            if slot in by_slot:
+                sample_rows[slot]=by_slot[slot]
+    for side in leg_pole_rest:
+        slot=f"thigh.{side}"
+        if slot in by_slot and by_slot[slot]["source"] in source.data.bones:
+            sample_rows[slot]=by_slot[slot]
 
     # Leg joints anchor all translation, so neither rest pose has to be a
     # neutral stand: hips and ankles are measured from the ground up.
@@ -465,12 +699,14 @@ def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in
                 and thigh.get("ref") in target.data.bones and foot.get("ref") in target.data.bones:
             joints[side]=(thigh,foot)
     grounded=len(joints)==2 and source_legs>1e-6 and target_legs>1e-6
+    arm_ik_rows=[r for r in usable if r["kind"] in {"IK_HAND","POLE_ARM"}]
+    primary_rows=[r for r in usable if r["kind"] not in {"IK_HAND","POLE_ARM"}]
     try:
         # Pass 1: sample the source in world space.
         track=[]
         for frame in frames:
             scene.frame_set(frame)
-            world={r["slot"]:source.matrix_world @ source.pose.bones[r["source"]].matrix for r in usable}
+            world={slot:source.matrix_world @ source.pose.bones[r["source"]].matrix for slot,r in sample_rows.items()}
             legs={side:((source.matrix_world @ source.pose.bones[thigh["source"]].matrix).translation,
                         (source.matrix_world @ source.pose.bones[foot["source"]].matrix).translation)
                   for side,(thigh,foot) in joints.items()}
@@ -498,7 +734,7 @@ def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in
                 travel=world["hips"].translation-source_rest["hips"].translation
                 travel.z=0
             desired={}
-            for r in usable:
+            for r in primary_rows:
                 slot=r["slot"]
                 swing=delta[slot] @ align[slot]
                 rotation=swing @ target_rest_rot[slot]
@@ -521,19 +757,52 @@ def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in
                 elif r["kind"]=="POLE" and side in legs:
                     hip,ankle=legs[side]
                     knee=world[slot].translation
-                    line=ankle-hip
-                    bend=(knee-hip)-line*((knee-hip).dot(line)/max(line.length_squared,1e-9))
-                    if bend.length<1e-4*max(line.length,1e-9):
-                        # A straight leg has no bend plane; aim where the knee faces.
-                        bend=rotation_of(world[slot]) @ source_inverse_rest[slot] @ Vector((0,-1,0))
-                    target_ankle=ankles[side] if grounded else ref_rest[slot].translation
-                    location=target_ankle-line*.5*scale+bend.normalized()*max(target_legs,line.length*scale)*.75
+                    thigh_slot=f"thigh.{side}"
+                    thigh_swing=(delta[thigh_slot] @ align[thigh_slot]) if thigh_slot in delta else swing
+                    p_dir,p_dist=leg_pole_rest.get(side,(Vector((0,-1,0)),max(target_legs,.5)*.75))
+                    t_hip=place(hip) if grounded else (ref_rest.get(thigh_slot,ref_rest[slot]).translation+(hip-travel)*scale)
+                    t_knee=place(knee) if grounded else (ref_rest[slot].translation+(knee-source_rest[slot].translation-travel)*scale)
+                    t_ankle=ankles[side] if grounded else ref_rest[slot].translation
+                    location=pole_location(t_hip,t_knee,t_ankle,thigh_swing @ p_dir,
+                                           max(p_dist,(t_ankle-t_hip).length*.75))
                 desired[slot]=(location,rotation)
             for slot,(location,rotation) in desired.items():
                 matrix=Matrix.Translation(location) @ rotation.to_matrix().to_4x4()
                 helper.pose.bones[helper_name[slot]].matrix_basis=helper_rest_inverse[slot] @ matrix
             helper.update_tag()
             view_layer.update()
+
+            # Substep 2: anchor IK hands and elbow poles from the target's posed shoulder
+            # sockets so arm proportions never hyper-extend or under-bend the IK chain.
+            if arm_ik_rows:
+                arm_targets={}
+                for side,kin in arm_kinematics.items():
+                    shoulder_world=target.matrix_world @ target.pose.bones[kin["ref_upper"]].head
+                    swing_u=delta[f"upper_arm.{side}"] @ align[f"upper_arm.{side}"]
+                    swing_f=delta[f"forearm.{side}"] @ align[f"forearm.{side}"]
+                    elbow_world=shoulder_world+swing_u @ kin["vec_upper"]
+                    wrist_world=elbow_world+swing_f @ kin["vec_fore"]
+                    arm_targets[side]=(shoulder_world,elbow_world,wrist_world,swing_u)
+                for r in arm_ik_rows:
+                    slot=r["slot"]
+                    side=slot_base(slot)[1]
+                    swing=delta[slot] @ align[slot]
+                    rotation=swing @ target_rest_rot[slot]
+                    location=target_rest[slot].translation.copy()
+                    if side in arm_targets:
+                        s_pos,e_pos,w_pos,swing_u=arm_targets[side]
+                        if r["kind"]=="IK_HAND":
+                            location=w_pos+swing @ (target_rest[slot].translation-ref_rest[slot].translation)
+                        elif r["kind"]=="POLE_ARM":
+                            kin=arm_kinematics[side]
+                            location=pole_location(s_pos,e_pos,w_pos,swing_u @ kin["pole_dir"],kin["pole_dist"])
+                    else:
+                        location=ref_rest[slot].translation+(world[slot].translation-source_rest[slot].translation-travel)*scale
+                    matrix=Matrix.Translation(location) @ rotation.to_matrix().to_4x4()
+                    helper.pose.bones[helper_name[slot]].matrix_basis=helper_rest_inverse[slot] @ matrix
+                helper.update_tag()
+                view_layer.update()
+
             for r in usable:
                 pose_bone=target.pose.bones[r["target"]]
                 local=target.convert_space(pose_bone=pose_bone,matrix=pose_bone.matrix,
@@ -555,15 +824,17 @@ def retarget(context,source,target,rows,frame_start,frame_end,align_rest=True,in
     action["cs_retarget"]=True
     action["cs_retarget_source"]=source.name
     animation.action=action
+    for prop_path,group,val in prop_curves:
+        write_curve(action,target,prop_path,0,group,[frame_start],[val])
     for r in usable:
         pose_bone=target.pose.bones[r["target"]]
         group=r["target"]
         data_samples=samples[r["slot"]]
         base=pose_bone.path_from_id()
-        if r["kind"] in {"HIPS","IK_FOOT","POLE"}:
+        if r["kind"] in {"HIPS","IK_FOOT","IK_HAND","POLE","POLE_ARM"}:
             for axis in range(3):
                 write_curve(action,target,base+".location",axis,group,frames,[v[axis] for v in data_samples["loc"]])
-        if r["kind"]=="POLE":
+        if r["kind"] in {"POLE","POLE_ARM"}:
             continue
         mode=pose_bone.rotation_mode
         if mode=="QUATERNION":
@@ -606,4 +877,16 @@ def import_fbx(context,filepath):
     armatures=[obj for obj in created if obj.type=="ARMATURE"]
     if not armatures:
         raise ValueError("The file contains no skeleton")
-    return max(armatures,key=lambda obj:len(obj.data.bones)),created
+    arm=max(armatures,key=lambda obj:len(obj.data.bones))
+    # Some Mixamo FBX files store metre bone coordinates inside a centimetre unit
+    # header, leaving a 1.7 cm armature (`scale = 0.01`) in Blender. Restore 1.7 m.
+    if arm.data.bones:
+        world_zs=[(arm.matrix_world @ pt).z for b in arm.data.bones for pt in (b.head_local,b.tail_local)]
+        local_span=max((pt.length for b in arm.data.bones for pt in (b.head_local,b.tail_local)),default=0.0)
+        world_span=max(world_zs)-min(world_zs)
+        if 0<world_span<0.05 and 0.3<=local_span<=10.0 and min(abs(s) for s in arm.scale)<0.05:
+            for obj in created:
+                if obj.parent not in created:
+                    obj.scale=tuple(s*100.0 for s in obj.scale)
+            context.view_layer.update()
+    return arm,created
